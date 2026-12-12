@@ -7,6 +7,7 @@ import queue
 import shutil
 import tempfile
 import threading
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -17,8 +18,9 @@ from export import (EXPORTERS, export_data, render_html, render_post,
                     render_posts_fragment)
 from images import IMAGE_DIR, download_image, image_local_path
 from cache_io import cache_lock, write_json
+from page_cache import PageIndex, index_path
 from filelock import Timeout
-from thread import (compress_pages, download_thread, get_temp_dir, load_index_data,
+from thread import (compress_pages, download_thread, get_index_path, get_temp_dir, load_index_data,
                     parse_pages_arg, save_index_data)
 from parse_qrcode import parse_qr_cookie_file
 
@@ -128,8 +130,19 @@ def load_paged_for(tid: int, only_po: bool) -> Optional[Dict[int, List[Dict]]]:
     return None
 
 
-def _available_pages(paged: Dict[int, List[Dict]]) -> List[int]:
-    return sorted(paged.keys())
+def _selection(tid, only_po, requested, *, preview=False):
+    path = thread_data_file(tid, only_po)
+    if path.is_file():
+        with path.open("rb") as source:
+            index = PageIndex.load(path, source)
+            if index is not None:
+                available = sorted(index.offsets)
+                pages = available if requested is None else requested
+                if preview:
+                    pages = [p for p in pages if p != 0][:PREVIEW_PAGE_LIMIT]
+                return available, index.read(source, sorted(set(pages) | {0}))
+    paged = load_paged_for(tid, only_po)
+    return sorted(paged or {}), paged
 
 
 def flatten_paged(paged: Dict[int, List[Dict]],
@@ -282,9 +295,57 @@ def api_config_qrcode():
             pass
 
 
+def _summary(key, entry):
+    return {
+        "key": key,
+        "thread_id": entry.get("thread_id"),
+        "only_po": bool(entry.get("only_po")),
+        "saved_pages_text": compress_pages(entry.get("saved_pages", [])),
+        "total_pages_known": entry.get("total_pages_known", 0),
+        "updated_at": entry.get("updated_at", ""),
+    }
+
+
+@lru_cache(maxsize=1)
+def _library_snapshot(_stamp):
+    # 进程中只保留最近一版列表摘要。文件被 CLI 或其他进程替换后自动失效。
+    items = [_summary(k, t) for k, t in load_index_data()["threads"].items()
+             if isinstance(t, dict) and t.get("op")]
+    return sorted(items, key=lambda t: t["updated_at"], reverse=True)
+
+
+def _library_page():
+    try:
+        page = int(request.args["page"])
+        size = int(request.args.get("page_size", "50"))
+        if page < 1 or not 1 <= size <= 100:
+            raise ValueError
+    except (ValueError, TypeError):
+        return jsonify({"ok": False, "error": "页码须为正整数，每页 1 到 100 串"}), 400
+    path = get_index_path()
+    items = []
+    if path.is_file():
+        st = path.stat()
+        items = _library_snapshot((path.resolve(), st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size))
+    keyword = request.args.get("q", "").strip().lower()
+    if keyword.startswith("no."):
+        keyword = keyword[3:].strip()
+    if keyword:
+        items = [t for t in items if keyword in str(t["thread_id"])]
+    total = len(items)
+    # 删除当前页最后一串后收回到上一页。
+    page = min(page, max(1, (total + size - 1) // size))
+    start = (page - 1) * size
+    return jsonify({"ok": True, "threads": items[start:start + size], "total": total,
+                    "page": page, "page_size": size})
+
+
 @app.route("/api/threads")
 def api_threads():
     try:
+        if "page" in request.args:
+            return _library_page()
+        # 不带分页参数仍返回历史接口的完整列表、页面数组和串首 HTML。
         idx = load_index_data()
     except (OSError, ValueError):
         return jsonify({"ok": False, "error": "无法读取本地索引，已保留原文件"}), 500
@@ -321,18 +382,7 @@ def api_threads():
             image_opts=op_img_opts,
         )
 
-        saved = t.get("saved_pages", [])
-
-        out.append({
-            "key": key,
-            "thread_id": thread_id,
-            "only_po": bool(t.get("only_po")),
-            "saved_pages": saved,
-            "saved_pages_text": compress_pages(saved),
-            "total_pages_known": t.get("total_pages_known", 0),
-            "updated_at": t.get("updated_at", ""),
-            "op_html": op_html,
-        })
+        out.append({**_summary(key, t), "saved_pages": t.get("saved_pages", []), "op_html": op_html})
 
     out.sort(key=lambda x: x.get("updated_at", ""), reverse=True)
 
@@ -350,7 +400,8 @@ def api_delete_thread(tid):
             with cache_lock(DATA_DIR, "index"):
                 idx = load_index_data()
                 idx["threads"].pop(key, None)
-                for path in (thread_data_file(tid, only_po), thread_meta_file(tid, only_po)):
+                for path in (thread_data_file(tid, only_po), thread_meta_file(tid, only_po),
+                             index_path(thread_data_file(tid, only_po))):
                     path.unlink(missing_ok=True)
                 for directory in (thread_data_dir(tid, only_po), get_temp_dir(tid, only_po)):
                     if directory.is_dir():
@@ -379,16 +430,16 @@ def api_preview():
         return jsonify({"ok": False, "error": "无效的串号"}), 400
 
     only_po = parse_bool(request.args.get("po"), False)
-    paged = load_paged_for(tid, only_po)
-
-    if paged is None:
-        return jsonify({"ok": False, "error": "数据不存在"}), 404
-
-    available = _available_pages(paged)
     try:
         requested = parse_pages_param(request.args.get("pages"))
     except ValueError as exc:
         return jsonify({"ok": False, "error": str(exc)}), 400
+    try:
+        available, paged = _selection(tid, only_po, requested, preview=True)
+    except (ValueError, OSError):
+        return jsonify({"ok": False, "error": "缓存不可读或正在更新，请重试"}), 409
+    if paged is None:
+        return jsonify({"ok": False, "error": "数据不存在"}), 404
 
     if requested is None:
         non_zero = [p for p in available if p != 0][:PREVIEW_PAGE_LIMIT]
@@ -446,20 +497,20 @@ def api_export(fmt):
         return jsonify({"ok": False, "error": "无效的串号"}), 400
 
     only_po = parse_bool(request.args.get("po"), False)
-    paged = load_paged_for(tid, only_po)
-
-    if paged is None:
-        return jsonify({"ok": False, "error": "数据不存在"}), 404
-
-    available = set(_available_pages(paged))
     try:
         requested = parse_pages_param(request.args.get("pages"))
     except ValueError as exc:
         return jsonify({"ok": False, "error": str(exc)}), 400
+    try:
+        available, paged = _selection(tid, only_po, requested, preview=False)
+    except (ValueError, OSError):
+        return jsonify({"ok": False, "error": "缓存不可读或正在更新，请重试"}), 409
+    if paged is None:
+        return jsonify({"ok": False, "error": "数据不存在"}), 404
 
     if requested is not None:
         wanted = set(requested) | {0}
-        missing = sorted(wanted - available)
+        missing = sorted(wanted - set(available))
 
         if missing:
             return jsonify({
@@ -599,6 +650,7 @@ def api_download_stream():
                 resume=resume,
                 userhash=userhash,
                 on_event=on_event,
+                collect=False,
                 render_page_fn=render_page,
                 save_images=save_images,
                 image_quality=image_quality,

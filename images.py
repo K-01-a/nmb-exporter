@@ -10,7 +10,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterable, Optional
 
 import requests
 
@@ -110,7 +110,7 @@ def download_image(img: str, ext: str, quality: str,
 
 
 def download_images_for_posts(
-    posts: List[Dict[str, Any]],
+    posts: Iterable[Dict[str, Any]],
     quality: str,
     *,
     base_dir: str = IMAGE_DIR,

@@ -136,6 +136,15 @@ input, select, textarea, button {
 }
 
 /* 库列表 */
+.lib-controls {
+  position:sticky;
+  top:0;
+  z-index:1;
+  padding:10px 14px;
+  background:#fff;
+  border-bottom:1px solid #e0e0e0;
+}
+
 .lib-list {
   display:flex;
   flex-direction:column;
@@ -305,6 +314,10 @@ input, select, textarea, button {
     max-width:100%;
     border-right:0;
     border-bottom:1px solid #e0e0e0;
+  }
+
+  #tab-library .sidebar {
+    max-height:45vh;
   }
 
   .sidebar.padded {
