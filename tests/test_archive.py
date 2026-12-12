@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import export
+import page_cache
 import thread
 import webui
 from cache_io import write_json
@@ -194,3 +195,188 @@ class ArchiveTests(unittest.TestCase):
                 thread.main()
             self.assertNotEqual(caught.exception.code, 0)
             self.assertEqual(thread.get_data_path(100, False).read_bytes(), original)
+
+    def enable_offsets(self):
+        threshold = patch.object(page_cache, "MIN_BYTES", 1)
+        threshold.start()
+        self.addCleanup(threshold.stop)
+
+    def test_indexed_updates_preserve_json_and_unchanged_bytes(self):
+        self.enable_offsets()
+        self.download()
+        path = thread.get_data_path(100, False)
+        initial = json.loads(path.read_bytes())
+        before = path.stat()
+        events = []
+        result = self.download(collect=False, on_event=events.append)
+        self.assertEqual(result["merged"], [])
+        self.assertEqual(events[-1]["count"], 4)
+        self.assertEqual(path.stat().st_ino, before.st_ino)
+        self.assertEqual(path.stat().st_mtime_ns, before.st_mtime_ns)
+        self.assertTrue(page_cache.index_path(path).is_file())
+
+        def updated(session, tid, number, *args):
+            value = page(session, tid, number, *args)
+            if number == 2:
+                value['replies'][0]["content"] = '更新 "2": [换行]\n🥝'
+            if number == 0:
+                value['op']['content'] = '新标题'
+            return value
+
+        with patch.object(thread, 'read_cache', side_effect=AssertionError('不应载入整串')):
+            result = self.download(fetch=updated, pages_arg='2')
+        self.assertEqual(result["successful_pages"], [0, 2])
+        current = json.loads(path.read_bytes())
+        self.assertEqual(current["0"][0]["content"], '新标题')
+        for key in ("1", "3"):
+            self.assertEqual(initial[key], current[key])
+        self.assertEqual(result["merged"], thread.flatten_paged(current))
+        self.assertEqual(self.client.get('/api/preview?tid=100&pages=2').json['count'], 2)
+        self.assertEqual(self.client.get('/api/preview?tid=100&pages=7').status_code, 400)
+        out = self.client.get('/api/export/json?tid=100&pages=2')
+        self.addCleanup(out.close)
+        self.assertEqual(json.loads(out.data), current["0"] + current["2"])
+        self.assertEqual(self.client.delete('/api/thread/100').status_code, 200)
+        self.assertFalse(page_cache.index_path(path).exists())
+
+    def test_offsets_recovery_and_portable_copy(self):
+        self.enable_offsets()
+        self.download()
+        path = thread.get_data_path(100, False)
+        original = json.loads(path.read_bytes())
+        with path.open('rb') as src:
+            index = page_cache.PageIndex.load(path, src)
+        updates = {1: [{'id': '111', 'content': '替换的首页'}], 12: [{'id': '121', 'content': '新页'}]}
+        with patch.object(page_cache.os, 'copy_file_range', create=True, side_effect=OSError):
+            index = index.replace(updates)
+        original.update({str(k): v for k, v in updates.items()})
+        self.assertEqual(json.loads(path.read_bytes()), original)
+        with path.open('rb') as src:
+            self.assertEqual(index.read(src, [12, 1]), updates)
+        for invalidate in ('missing', 'broken', 'changed'):
+            if invalidate == 'missing':
+                page_cache.index_path(path).unlink()
+            elif invalidate == 'broken':
+                page_cache.index_path(path).write_bytes(b'nonsense')
+            else:
+                original["1"][0]["content"] = "外部修改缓存"
+                write_json(path, original)
+            with self.subTest(invalidate=invalidate), path.open('rb') as src:
+                restored = page_cache.PageIndex.load(path, src)
+                self.assertEqual(restored.read(src, restored.offsets), {int(k): v for k, v in original.items()})
+
+    def test_indexed_partial_write_failure_preserves_both_files(self):
+        self.enable_offsets()
+        self.download()
+        path = thread.get_data_path(100, False)
+        with path.open('rb') as src:
+            index = page_cache.PageIndex.load(path, src)
+        index_file = page_cache.index_path(path)
+        before = path.read_bytes(), index_file.read_bytes()
+        with patch.object(page_cache, '_copy', side_effect=OSError), self.assertRaises(OSError):
+            index.replace({1: [{'id': '101', 'content': '新内容'}]})
+        self.assertEqual((path.read_bytes(), index_file.read_bytes()), before)
+        path.write_bytes(before[0].replace(b'],\n  "1"', b']\n  "1"'))
+        with self.assertRaises(ValueError):
+            self.download()
+
+    def test_indexed_preview_only_parses_selected_pages(self):
+        self.enable_offsets()
+        self.download()
+        path = thread.get_data_path(100, False)
+        with path.open('rb') as src:
+            page_cache.PageIndex.load(path, src)
+        with patch.object(page_cache, '_validate', wraps=page_cache._validate) as check, \
+             patch.object(webui, 'load_paged_for', side_effect=AssertionError("不应解析整串")):
+            res = self.client.get('/api/preview?tid=100&pages=2')
+            self.assertEqual(res.json["rendered_pages"], [0, 2])
+            self.assertEqual(res.json["available_pages"], [0, 1, 2, 3])
+            self.assertEqual(check.call_count, 2)
+
+    def test_new_large_archives_build_offsets_while_writing(self):
+
+        path = thread.get_data_path(100, False)
+        pages = {i: [{'id': str(i + 100), 'content': '蓝' * 5500}] for i in range(72)}
+        original = thread.merge_and_save_data(path, pages)
+        self.assertGreater(path.stat().st_size, page_cache.MIN_BYTES)
+        self.assertTrue(page_cache.index_path(path).exists())
+        self.assertEqual(thread.read_cache(path), original)
+        with patch.object(page_cache, '_scan', side_effect=AssertionError('不应重复扫描')):
+            with path.open('rb') as source:
+                index = page_cache.PageIndex.load(path, source)
+                self.assertEqual(index.read(source, [70]), {70: pages[70]})
+            changed = {0: [{'id': '100', 'content': '开头'}], 71: [{'id': '171', 'content': '结尾'}]}
+            index.replace(changed)
+            with path.open('rb') as source:
+                updated = page_cache.PageIndex.load(path, source)
+                self.assertEqual(updated.read(source, updated.offsets), {**pages, **changed})
+
+    def test_legacy_crlf_and_irregular_format_fallback(self):
+
+        self.enable_offsets()
+        self.download()
+        path = thread.get_data_path(100, False)
+        contents = thread.read_cache(path)
+        path.write_bytes(path.read_bytes().replace(b'\n', b'\r\n'))
+        with path.open('rb') as source:
+            index = page_cache.PageIndex.load(path, source)
+            self.assertEqual(index.read(source, [1]), {1: contents['1']})
+        self.assertEqual(index.replace({1: contents['1']}), index)
+        path.write_text(json.dumps(contents, separators=(',',':')), encoding='utf-8')
+        with path.open('rb') as source:
+            self.assertIsNone(page_cache.PageIndex.load(path, source))
+        self.assertEqual(self.client.get('/api/preview?tid=100&pages=1').json['count'], 2)
+        self.assertEqual(self.download()['merged'], thread.flatten_paged(contents))
+
+    def test_partial_file_write_is_detected(self):
+
+        class Full(io.BytesIO):
+            def write(self, b):
+                return super().write(b[:-1])
+
+        with self.assertRaises(OSError):
+            page_cache._write(Full(), b'complete')
+
+    def test_library_summary_paginates_and_tracks_external_updates(self):
+        self.download()
+        entry = thread.load_index_data()['threads']['100']
+        rows = {str(i): dict(entry, key=str(i), thread_id=i, updated_at=str(i)) for i in range(100, 201)}
+        thread.save_index_data({"threads": rows})
+        with patch.object(webui, 'render_post', side_effect=AssertionError('摘要不需要串首 HTML')), \
+             patch.object(webui, 'load_index_data', wraps=thread.load_index_data) as load:
+            first = self.client.get('/api/threads?page=1').json
+            self.assertEqual((len(first['threads']), first['total']), (50, 101))
+            self.assertEqual(first['threads'][0]['thread_id'], 200)
+            self.assertNotIn('op_html', first['threads'][0])
+            self.assertNotIn('saved_pages', first['threads'][0])
+            last = self.client.get('/api/threads?page=3').json
+            self.assertEqual([t['thread_id'] for t in last['threads']], [100])
+            filtered = self.client.get('/api/threads?page=3&q=No.141').json
+            self.assertEqual((filtered['total'], filtered['page']), (1, 1))
+            self.assertEqual(filtered['threads'][0]['thread_id'], 141)
+            self.assertEqual(load.call_count, 1)
+            self.assertEqual(self.client.delete('/api/thread/100').status_code, 200)
+            reduced = self.client.get('/api/threads?page=3').json
+            self.assertEqual((reduced['page'], reduced['total']), (2, 100))
+            thread.save_index_data({"threads": {"100": entry}})
+            self.assertEqual(self.client.get('/api/threads?page=2').json['total'], 1)
+        # 未分页 API 保留旧字段。
+        legacy = self.client.get('/api/threads').json['threads'][0]
+        self.assertIn('op_html', legacy)
+        self.assertEqual(legacy['saved_pages'], [0, 1, 2, 3])
+        for query in ('page=0', 'page=x', 'page=1&page_size=101', 'page=1&page_size=0'):
+            self.assertEqual(self.client.get('/api/threads?' + query).status_code, 400)
+
+    def test_ordered_downloader_bounds_scheduled_pages(self):
+        submitted = []
+
+        def pages():
+            for i in range(100):
+                submitted.append(i)
+                yield i
+
+        ordered = thread._ordered_pages(pages(), lambda page: page, 3)
+        for i, (number, future) in enumerate(ordered):
+            self.assertEqual((number, future.result()), (i, i))
+            self.assertLessEqual(len(submitted) - i, 6)
+        self.assertEqual(submitted, list(range(100)))

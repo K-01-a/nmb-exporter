@@ -92,3 +92,31 @@ class BrowserTests(unittest.TestCase):
 
         posts = json.loads(download.value.path().read_bytes())
         self.assertEqual([int(post["id"]) for post in posts], list(range(41000, 41004)))
+
+    def test_library_pages_and_filter(self):
+        page = self.page
+        first = thread.load_index_data()['threads']['40000']
+        rows = {str(i): dict(first, key=str(i), thread_id=i, updated_at=str(i)) for i in range(40000, 40051)}
+        thread.save_index_data({"threads": rows})
+        page.locator('[data-tab="library"]').click()
+        entries = page.locator('.lib-item')
+        expect(entries).to_have_count(50)
+        expect(page.locator('#libPrev')).to_be_disabled()
+        page.locator('#libNext').click()
+        expect(entries).to_have_count(1)
+        expect(page.locator('#libNext')).to_be_disabled()
+        expect(entries).to_contain_text('40000')
+        page.locator('#libPrev').click()
+        expect(entries).to_have_count(50)
+        page.set_viewport_size({'width': 375, 'height': 720})
+        field = page.get_by_role('searchbox', name='按串号查找')
+        field.fill('No.40000')
+        expect(entries).to_have_count(1)
+        expect(page.locator('#libPages')).to_have_text('1 / 1 · 共 1 串')
+        entries.click()
+        page.frame_locator('#libPreview').get_by_text("样本 40000 页码 0").wait_for()
+        self.assertTrue(page.evaluate('document.documentElement.scrollWidth <= innerWidth'))
+        field.fill('98765')
+        expect(page.locator('#libraryEmpty')).to_have_text('没有匹配的串')
+        field.fill('')
+        expect(entries).to_have_count(50)

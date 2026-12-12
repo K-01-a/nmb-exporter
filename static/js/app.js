@@ -403,21 +403,48 @@ $$('#exportButtons button').forEach(btn => {
 });
 
 // ========== 本地库 ==========
-let libraryVersion = 0;
-function refreshLibrary() {
-  const version = ++libraryVersion;
-  fetch('/api/threads')
-    .then(r => r.json())
-    .then(d => {
-      if (version !== libraryVersion) return;
-      if (!d.ok) return toast(d.error || '读取本地库失败', 'error');
-      state.libraryList = d.threads || [];
-      renderLibraryList();
-    })
-    .catch(() => {
-      if (version === libraryVersion) toast('读取本地库失败，请重试', 'error');
-    });
+let libraryPage = 1;
+let libraryPages = 1;
+let libraryRequest;
+let libraryFilterTimer;
+
+async function refreshLibrary(page = libraryPage) {
+  window.clearTimeout(libraryFilterTimer);
+  libraryRequest?.abort();
+  const controller = new AbortController();
+  libraryRequest = controller;
+  const q = $('#libFilter').value.trim();
+  const params = new URLSearchParams({page, page_size: 50, q});
+  $('#libPrev').disabled = $('#libNext').disabled = true;
+  try {
+    const response = await fetch('/api/threads?' + params, {signal: controller.signal});
+    const d = await response.json();
+    if (controller.signal.aborted) return;
+    if (!d.ok) throw new Error(d.error || '读取本地库失败');
+    libraryPage = d.page;
+    libraryPages = Math.max(1, Math.ceil(d.total / d.page_size));
+    $('#libPages').textContent = libraryPage + ' / ' + libraryPages + ' · 共 ' + d.total + ' 串';
+    $('#libraryEmpty').textContent = q ? '没有匹配的串' : '本地无缓存数据';
+    state.libraryList = d.threads;
+    renderLibraryList();
+    $('#tab-library .sidebar').scrollTop = 0;
+  } catch (error) {
+    if (!controller.signal.aborted) toast(error.message || '读取本地库失败，请重试', 'error');
+  } finally {
+    if (libraryRequest === controller) {
+      $('#libPrev').disabled = libraryPage <= 1;
+      $('#libNext').disabled = libraryPage >= libraryPages;
+    }
+  }
 }
+
+$('#libPrev').addEventListener('click', () => refreshLibrary(libraryPage - 1));
+$('#libNext').addEventListener('click', () => refreshLibrary(libraryPage + 1));
+$('#libFilter').addEventListener('input', () => {
+  libraryRequest?.abort();
+  window.clearTimeout(libraryFilterTimer);
+  libraryFilterTimer = window.setTimeout(() => refreshLibrary(1), 200);
+});
 
 function renderLibraryList() {
   const c = $('#libraryList');

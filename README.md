@@ -212,12 +212,29 @@ with use_env(ExportEnv(image_dir="/tmp/export-42")):
 
 > **没有 `images.py` 也能用**：默认 resolver 只在 `images` 模块**本身缺失**时才退化为 `base_dir/文件名`，正好对应「宿主已把图片备好放进临时目录」的常见用法。若 `images.py` 存在但它自己的依赖有问题（例如没装 `requests`），仍会照常抛出错误，不会被静默吞掉。需要其它布局请注入自己的 `image_resolver`。
 
+## 长串预览和更新
+
+本地库每页显示 50 串，可按串号或串号片段查找。网页只加载本页摘要，选中后再请求预览。
+`GET /api/threads?page=1&page_size=50&q=500` 支持指定页码、每页条数（1 到 100）和串号片段。
+分页响应包含 `total`、`page`、`page_size` 和 `threads`。省略 `page` 时仍返回完整列表、串首 HTML 和已缓存页码。
+
+正文保存在原来的分页 JSON 文件里。Web 预览和按页导出会优先按索引读取串首与所选页。
+文件达到 1 MiB 后可使用同名 `.offsets` 记录每页的位置和楼层数。首次打开旧缓存会逐页校验一次，
+新下载的长串可在写入时直接生成索引。缺失、损坏或因文件移动而失效的索引会自动重建。
+旧版扁平列表或不同缩进的 JSON 也可以通过原有解析器读取。
+
+续传时，未变化的页面不会触发正文文件重写。页面有变化时，会在同一目录组装完整的临时文件，
+只重新编码变化的页，然后原子替换。请为这份临时副本留出磁盘空间。备份时可以省略 `.offsets`。
+调用 Python 接口 `download_thread()` 默认仍返回全部楼层。只需要更新本地文件时可传
+`collect=False`，此时返回值的 `merged` 是空列表，事件里的总楼层数仍覆盖整串。
+
 ## 数据目录结构
 
 ```
 data/
 ├── index.json                  # 所有已缓存串的索引（Web UI 列表来源）
 ├── <串号>.json                 # 正文，按页存储：{"0": [OP], "1": [...], ...}
+├── <串号>.offsets              # 长串的页位置索引，可自动重建
 ├── <串号>.meta.json            # 已抓取的页号等元信息
 ├── <串号>_po.json              # 「只看 PO」模式下的对应文件
 ├── <串号>_po.meta.json
@@ -232,6 +249,7 @@ data/
 ├── thread.py           # 抓取与缓存核心 + 命令行入口
 ├── export.py           # 六种格式的导出实现（JSON/TXT/JPG/DOC/PDF/HTML）
 ├── cache_io.py         # 文件锁与原子写入
+├── page_cache.py       # 长串按页读取、增量更新和页位置索引
 ├── images.py           # CDN 选择、图片下载与缓存
 ├── parse_qrcode.py     # 二维码 Cookie 解析
 ├── webui.py            # Flask Web UI 与 REST / SSE 接口

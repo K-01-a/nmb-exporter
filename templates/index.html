@@ -105,6 +105,15 @@
   <div class="tab-pane" id="tab-library">
     <div class="main">
       <div class="sidebar">
+        <div class="lib-controls">
+          <input id="libFilter" type="search" inputmode="numeric" maxlength="32" class="form-control form-control-sm"
+                 aria-label="按串号查找" placeholder="按串号查找">
+          <div class="d-flex align-items-center justify-content-between gap-1 mt-2">
+            <button type="button" class="btn btn-sm btn-outline-secondary" id="libPrev" disabled>上一页</button>
+            <span class="small text-muted" id="libPages" aria-live="polite"></span>
+            <button type="button" class="btn btn-sm btn-outline-secondary" id="libNext" disabled>下一页</button>
+          </div>
+        </div>
         <div id="libraryList" class="lib-list"></div>
         <div id="libraryEmpty" class="text-muted small text-center p-4 d-none">本地无缓存数据</div>
       </div>

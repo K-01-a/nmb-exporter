@@ -14,7 +14,8 @@ import os
 import sys
 import time
 import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from functools import wraps
 from pathlib import Path
@@ -26,6 +27,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 from cache_io import cache_lock, write_json
+from page_cache import PageIndex, index_path, write_pages
 from export import EXPORTERS, export_data
 from images import IMAGE_DIR, download_images_for_posts
 
@@ -377,6 +379,11 @@ def read_cache(data_path: Path) -> Dict[str, List[Dict[str, Any]]]:
     raise ValueError(f"缓存格式无效，已保留原文件 {data_path}")
 
 
+def _clean_page(posts: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    by_id = {str(p["id"]): p for p in posts if p.get("id") and str(p["id"]) not in IGNORED_POST_IDS}
+    return _sort_page_posts(list(by_id.values()))
+
+
 def merge_and_save_data(data_path: Path,
                         new_paged: Dict[int, List[Dict[str, Any]]],
                         existing: Optional[Dict[str, List[Dict[str, Any]]]] = None
@@ -384,17 +391,33 @@ def merge_and_save_data(data_path: Path,
     """调用者持有串锁。只合并已验证的成功页。"""
     if existing is None:
         existing = read_cache(data_path)
+    changed = False
     for page, posts in new_paged.items():
-        m: Dict[str, Dict[str, Any]] = {}
-        for p in posts:
-            pid = str(p.get("id", ""))
-            if pid and pid not in IGNORED_POST_IDS:
-                m[pid] = p
-        existing[str(page)] = _sort_page_posts(list(m.values()))
-
-    if new_paged:
-        write_json(data_path, existing)
+        cleaned = _clean_page(posts)
+        if existing.get(str(page)) != cleaned:
+            existing[str(page)] = cleaned
+            changed = True
+    if changed:
+        write_pages(data_path, existing)
     return existing
+
+
+def _ordered_pages(pages, fetch, workers):
+    """保留并发抓取和按页输出，慢页最多积压两批结果。"""
+    pending = deque()
+    workers = max(1, workers)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for page in pages:
+            pending.append((page, pool.submit(fetch, page)))
+            if len(pending) >= 2 * workers:
+                yield pending.popleft()
+        yield from pending
+
+
+def _indexed_posts(index: PageIndex):
+    with index.path.open("rb") as source:
+        for number in sorted(index.offsets):
+            yield from index.read(source, [number])[number]
 
 
 def flatten_paged(paged: Dict[str, List[Dict[str, Any]]],
@@ -476,6 +499,7 @@ def download_thread(
     render_page_fn: Optional[Callable[[List[Dict[str, Any]]], str]] = None,
     save_images: bool = False,
     image_quality: str = "thumb",
+    collect: bool = True,
 ) -> Dict[str, Any]:
     """统一下载入口。on_event 回调按页码顺序产出 page_done。"""
     def emit(ev):
@@ -492,7 +516,16 @@ def download_thread(
         # 1. 总页数
         explicit_pages = parse_pages_arg([pages_arg]) if pages_arg else None
         data_path = get_data_path(thread_id, only_po)
-        existing = read_cache(data_path)
+        index = None
+        if data_path.is_file():
+            with data_path.open("rb") as source:
+                index = PageIndex.load(data_path, source)
+                if index is not None:
+                    existing = {"0": index.read(source, [0]).get(0, [])}
+                    counts = {k: info[2] for k, info in index.offsets.items()}
+        if index is None:
+            existing = read_cache(data_path)
+            counts = {int(k): len(v) for k, v in existing.items()}
         meta = load_meta(thread_id, only_po)
         emit({"event": "stage", "stage": "fetch_total"})
         total = get_total_pages(session, thread_id, api_prefix, userhash, limiter)
@@ -508,7 +541,7 @@ def download_thread(
             force_refresh: Set[int] = set(target)
         else:
             all_pages = [0] + list(range(1, total + 1))
-            saved: Set[int] = {int(k) for k, posts in existing.items() if posts}
+            saved = {k for k, count in counts.items() if count}
             recorded = meta.get("saved_pages")
             saved.intersection_update(p for p in (recorded if isinstance(recorded, list) else []) if isinstance(p, int))
             if resume and saved:
@@ -555,49 +588,44 @@ def download_thread(
             write_json(tp, data)
             return p, data
 
-        ordered = sorted(target)
-        next_idx = 0
-        completed: Dict[int, Optional[Dict[str, Any]]] = {}
-
-        with ThreadPoolExecutor(max_workers=max(1, threads)) as ex:
-            futs = {ex.submit(fetch_with_cache, p): p for p in target}
-            for fut in as_completed(futs):
+        for number, future in _ordered_pages(target, fetch_with_cache, threads):
+            try:
+                _, data = future.result()
+            except Exception:
+                data = None
+            if data is None:
+                failed.add(number)
+                emit({"event": "page_failed", "page": number})
+                continue
+            successful.add(number)
+            if number == 0:
+                op_cookie = data["op"].get("cookie")
+                data["op"]["is_po"] = True
+            posts = _posts_of_page(data, op_cookie)
+            all_new_paged[number] = posts
+            ev: Dict[str, Any] = {"event": "page_done", "page": number, "count": len(posts)}
+            if render_page_fn is not None and number in preview_pages:
                 try:
-                    p, data = fut.result()
-                except Exception:
-                    # 失败也要推进按页输出的游标，不能阻塞后续成功的页面。
-                    p, data = futs[fut], None
-
-                completed[p] = data
-
-                while next_idx < len(ordered) and ordered[next_idx] in completed:
-                    pp = ordered[next_idx]
-                    pd = completed.pop(pp)
-                    if pd is None:
-                        failed.add(pp)
-                        emit({"event": "page_failed", "page": pp})
-                    else:
-                        successful.add(pp)
-                        if pp == 0:
-                            op_cookie = pd["op"].get("cookie")
-                            pd["op"]["is_po"] = True
-                        posts = _posts_of_page(pd, op_cookie)
-                        all_new_paged[pp] = posts
-                        ev: Dict[str, Any] = {"event": "page_done",
-                                               "page": pp, "count": len(posts)}
-                        if render_page_fn is not None and pp in preview_pages:
-                            try: ev["html"] = render_page_fn(posts)
-                            except Exception as e:
-                                ev["html"] = f"<div class='post'><div class='content'>渲染失败: {e}</div></div>"
-                        emit(ev)
-                    next_idx += 1
+                    ev["html"] = render_page_fn(posts)
+                except Exception as exc:
+                    ev["html"] = f"<div class='post'><div class='content'>渲染失败: {exc}</div></div>"
+            emit(ev)
 
         # 5. 合并落盘（按页）
-        merged_paged = merge_and_save_data(data_path, all_new_paged, existing)
-        merged = flatten_paged(merged_paged)
+        if index is None:
+            merged_paged = merge_and_save_data(data_path, all_new_paged, existing)
+            counts = {int(k): len(v) for k, v in merged_paged.items()}
+            merged = flatten_paged(merged_paged) if collect or save_images else []
+        else:
+            updates = {p: _clean_page(posts) for p, posts in all_new_paged.items()}
+            index = index.replace(updates)
+            counts = {k: info[2] for k, info in index.offsets.items()}
+            merged_paged = {"0": updates.get(0, existing["0"])}
+            # Python 库调用仍可拿到完整 merged，Web 和只更新缓存的 CLI 不需要展开整串。
+            merged = list(_indexed_posts(index)) if collect else []
 
         # 6. meta + index
-        new_saved = sorted(int(k) for k, posts in merged_paged.items() if posts)
+        new_saved = sorted(k for k, count in counts.items() if count)
         previous_total = meta.get("total_pages_known")
         total_known = max(previous_total if isinstance(previous_total, int) else 0, total)
         meta.update({
@@ -619,7 +647,8 @@ def download_thread(
                       "quality": image_quality})
                 image_base_dir = str(Path(IMAGE_DIR) / str(thread_id))
                 res = download_images_for_posts(
-                    merged, image_quality, base_dir=image_base_dir,
+                    _indexed_posts(index) if index is not None and not collect else merged,
+                    image_quality, base_dir=image_base_dir,
                     session=session, limiter=limiter, threads=threads,
                     on_progress=lambda d: emit({"event": "image_progress", **d}),
                 )
@@ -632,7 +661,7 @@ def download_thread(
         status = "success" if not failed and not images_failed else ("partial" if successful else "failed")
         emit({
             "event": "all_done", "status": status,
-            "count": len(merged),
+            "count": sum(counts.values()),
             "successful_pages": sorted(successful),
             "failed_pages": sorted(failed),
             "saved_pages": new_saved,
@@ -642,7 +671,7 @@ def download_thread(
             "status": status,
             "successful_pages": sorted(successful),
             "failed_pages": sorted(failed),
-            "merged": merged,
+            "merged": merged if collect else [],
         }
     except Exception as e:
         emit({"event": "error", "error": str(e)})
@@ -709,14 +738,15 @@ def main():
 
     pages_arg = ",".join(args.pages) if args.pages else None
     data_path = get_data_path(args.thread_id, args.only_po)
-    if args.output and Path(args.output).resolve() == data_path.resolve():
+    if args.output and Path(args.output).resolve() in (data_path.resolve(), index_path(data_path).resolve()):
         parser.error("输出路径不能覆盖输入缓存，请使用 -o 指定新文件")
     try:
         wanted = parse_pages_arg([args.export_pages]) if args.export_pages else None
+        collect = wanted is None and (args.format != "json" or bool(args.output))
         result = download_thread(
             args.thread_id, only_po=args.only_po, pages_arg=pages_arg,
             threads=args.threads, resume=args.resume, userhash=userhash,
-            on_event=_cli_event_handler,
+            on_event=_cli_event_handler, collect=collect,
             save_images=args.save_images,
             image_quality=args.image_quality,
         )
@@ -727,15 +757,22 @@ def main():
         sys.exit(1)
 
     if wanted is not None:
-        paged = read_cache(data_path)
         wanted_set = set(wanted) | {0}
+        with data_path.open("rb") as source:
+            index = PageIndex.load(data_path, source)
+            if index is None:
+                paged = read_cache(data_path)
+            else:
+                paged = {str(k): v for k, v in index.read(source, sorted(wanted_set)).items()}
         available = set(int(k) for k in paged.keys()) if paged else set()
         missing = sorted(wanted_set - available)
         if missing:
             print(f"错误：以下页未保存，无法导出: {missing}"); sys.exit(2)
         merged = flatten_paged(paged, sorted(wanted_set))
-    else:
+    elif collect:
         merged = result["merged"]
+    else:
+        return
 
     if not merged:
         print("没有可导出内容。"); return
