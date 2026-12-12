@@ -9,8 +9,8 @@ Web UI 可 import:
     from parse_qrcode import decode_qr, parse_qr_cookie_file, parse_qr_cookie_raw
 
 依赖（任选其一）：
-    pip install pyzbar Pillow
-    pip install opencv-python
+    pip install pyzbar Pillow filelock
+    pip install opencv-python filelock
 """
 
 import argparse
@@ -18,6 +18,8 @@ import json
 import sys
 from pathlib import Path
 from typing import Dict
+
+from cache_io import write_json
 
 
 def decode_qr(image_path: str) -> str:
@@ -123,10 +125,7 @@ def main():
         sys.exit(1)
 
     try:
-        raw = decode_qr(str(img_path))
-        print(f"二维码原始内容: {raw}")
-
-        info = parse_qr_cookie_raw(raw)
+        info = parse_qr_cookie_file(str(img_path))
     except Exception as e:
         print(f"错误：{e}")
         sys.exit(1)
@@ -150,11 +149,9 @@ def main():
     config["cookie"] = cookie
     config["name"] = name
 
-    with open(config_path, "w", encoding="utf-8") as f:
-        json.dump(config, f, ensure_ascii=False, indent=2)
+    write_json(config_path, config)
 
     print(f"\n已写入配置文件: {config_path}")
-    print(f"  cookie : {cookie}")
     print(f"  name   : {name}")
 
 

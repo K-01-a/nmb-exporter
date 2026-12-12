@@ -7,3 +7,4 @@ Flask>=3.0.0
 pyzbar>=0.1.9
 opencv-python>=4.8.0
 python-dotenv>=1.0.0
+filelock>=3.13.1

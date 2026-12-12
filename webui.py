@@ -16,13 +16,15 @@ from flask import (Flask, Response, abort, after_this_request, jsonify,
 from export import (EXPORTERS, export_data, render_html, render_post,
                     render_posts_fragment)
 from images import IMAGE_DIR, download_image, image_local_path
-from thread import download_thread
+from cache_io import cache_lock, write_json
+from filelock import Timeout
+from thread import (compress_pages, download_thread, get_temp_dir, load_index_data,
+                    parse_pages_arg, save_index_data)
 from parse_qrcode import parse_qr_cookie_file
 
 app = Flask(__name__)
 
 DATA_DIR = Path("data")
-INDEX_FILE = DATA_DIR / "index.json"
 CONFIG_FILE = Path("config.json")
 PREVIEW_PAGE_LIMIT = 5
 
@@ -31,50 +33,14 @@ def read_config() -> Dict[str, Any]:
     if not CONFIG_FILE.exists():
         return {}
     try:
-        return json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        cfg = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        return cfg if isinstance(cfg, dict) else {}
     except Exception:
         return {}
 
 
 def write_config(cfg: Dict[str, Any]) -> None:
-    CONFIG_FILE.write_text(
-        json.dumps(cfg, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-
-
-def load_index_data() -> Dict[str, Any]:
-    if not INDEX_FILE.exists():
-        return {"threads": {}}
-
-    try:
-        d = json.loads(INDEX_FILE.read_text(encoding="utf-8"))
-    except Exception:
-        return {"threads": {}}
-
-    if not isinstance(d, dict):
-        return {"threads": {}}
-
-    threads = d.get("threads")
-
-    if isinstance(threads, list):
-        d["threads"] = {
-            t.get("key"): t
-            for t in threads
-            if isinstance(t, dict) and t.get("key")
-        }
-    elif not isinstance(threads, dict):
-        d["threads"] = {}
-
-    return d
-
-
-def save_index_data(idx: Dict[str, Any]) -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    INDEX_FILE.write_text(
-        json.dumps(idx, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    write_json(CONFIG_FILE, cfg)
 
 
 def thread_key(tid: int, only_po: bool) -> str:
@@ -181,64 +147,7 @@ def flatten_paged(paged: Dict[int, List[Dict]],
 
 
 def parse_pages_param(s: Optional[str]) -> Optional[List[int]]:
-    if not s:
-        return None
-
-    s = s.strip()
-
-    if not s:
-        return None
-
-    out = set()
-
-    for part in s.split(","):
-        part = part.strip()
-
-        if not part:
-            continue
-
-        if "-" in part:
-            try:
-                a, b = part.split("-", 1)
-                a, b = int(a), int(b)
-
-                if a > b:
-                    a, b = b, a
-
-                out.update(range(a, b + 1))
-            except ValueError:
-                continue
-        else:
-            try:
-                out.add(int(part))
-            except ValueError:
-                continue
-
-    return sorted(out)
-
-
-def compress_pages(pages: List[int]) -> str:
-    if not pages:
-        return ""
-
-    pages = sorted(set(pages))
-    parts: List[str] = []
-    i = 0
-
-    while i < len(pages):
-        j = i
-
-        while j + 1 < len(pages) and pages[j + 1] == pages[j] + 1:
-            j += 1
-
-        if j > i:
-            parts.append(f"{pages[i]}-{pages[j]}")
-        else:
-            parts.append(str(pages[i]))
-
-        i = j + 1
-
-    return ",".join(parts)
+    return parse_pages_arg([s]) if s and s.strip() else None
 
 
 def parse_bool(v: Any, default: bool = False) -> bool:
@@ -317,14 +226,15 @@ def index():
 @app.route("/api/config", methods=["GET", "POST"])
 def api_config():
     if request.method == "GET":
-        return jsonify({"ok": True, "config": read_config()})
+        configured = bool(read_config().get("cookie") or os.getenv("NM_USER_HASH"))
+        return jsonify({"ok": True, "config": {"configured": configured}})
 
-    data = request.get_json(force=True, silent=True) or {}
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not isinstance(data.get("cookie"), str):
+        return jsonify({"ok": False, "error": "请提供 Cookie 字符串"}), 400
     cfg = read_config()
-
-    if "cookie" in data:
-        cfg["cookie"] = (data.get("cookie") or "").strip()
-
+    cfg["cookie"] = data["cookie"].strip()
+    cfg.pop("name", None)
     write_config(cfg)
 
     return jsonify({"ok": True})
@@ -349,14 +259,13 @@ def api_config_qrcode():
         cfg = read_config()
         cfg["cookie"] = info["cookie"]
 
-        if info.get("name"):
-            cfg["name"] = info["name"]
+        cfg["name"] = info.get("name", "")
 
         write_config(cfg)
 
         return jsonify({
             "ok": True,
-            "cookie": info["cookie"],
+            "configured": True,
             "name": info.get("name", ""),
         })
 
@@ -375,7 +284,10 @@ def api_config_qrcode():
 
 @app.route("/api/threads")
 def api_threads():
-    idx = load_index_data()
+    try:
+        idx = load_index_data()
+    except (OSError, ValueError):
+        return jsonify({"ok": False, "error": "无法读取本地索引，已保留原文件"}), 500
     threads = idx.get("threads", {})
     out = []
 
@@ -432,40 +344,28 @@ def api_delete_thread(tid):
     only_po = parse_bool(request.args.get("po"), False)
     key = thread_key(tid, only_po)
 
-    idx = load_index_data()
-    threads = idx.get("threads", {})
-
-    if key in threads:
-        del threads[key]
-        idx["threads"] = threads
-        save_index_data(idx)
-
-    for p in [
-        thread_data_file(tid, only_po),
-        thread_meta_file(tid, only_po),
-    ]:
-        try:
-            if p.exists():
-                p.unlink()
-        except OSError:
-            pass
-
-    old_dir = thread_data_dir(tid, only_po)
-
-    if old_dir.exists() and old_dir.is_dir():
-        shutil.rmtree(old_dir, ignore_errors=True)
-
-    tmp_dir = Path(".temp") / key
-
-    if tmp_dir.exists() and tmp_dir.is_dir():
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-
-    if not only_po:
-        img_dir = Path(IMAGE_DIR) / str(tid)
-
-        if img_dir.exists() and img_dir.is_dir():
-            shutil.rmtree(img_dir, ignore_errors=True)
-
+    try:
+        with cache_lock(DATA_DIR, str(tid)):
+            # 和下载保持同样的加锁顺序。仅在最后一个版本删除时清理共享图片。
+            with cache_lock(DATA_DIR, "index"):
+                idx = load_index_data()
+                idx["threads"].pop(key, None)
+                for path in (thread_data_file(tid, only_po), thread_meta_file(tid, only_po)):
+                    path.unlink(missing_ok=True)
+                for directory in (thread_data_dir(tid, only_po), get_temp_dir(tid, only_po)):
+                    if directory.is_dir():
+                        shutil.rmtree(directory)
+                other_exists = (thread_data_file(tid, not only_po).exists()
+                                or thread_data_dir(tid, not only_po).is_dir()
+                                or thread_key(tid, not only_po) in idx["threads"])
+                images = Path(thread_image_base_dir(tid))
+                if not other_exists and images.is_dir():
+                    shutil.rmtree(images)
+                save_index_data(idx)
+    except Timeout:
+        return jsonify({"ok": False, "error": "缓存正在更新，请稍后重试"}), 409
+    except (OSError, ValueError):
+        return jsonify({"ok": False, "error": "删除未完成，请检查缓存与索引"}), 500
     return jsonify({"ok": True})
 
 
@@ -473,6 +373,8 @@ def api_delete_thread(tid):
 def api_preview():
     try:
         tid = int(request.args.get("tid"))
+        if tid <= 0:
+            raise ValueError
     except (TypeError, ValueError):
         return jsonify({"ok": False, "error": "无效的串号"}), 400
 
@@ -483,11 +385,17 @@ def api_preview():
         return jsonify({"ok": False, "error": "数据不存在"}), 404
 
     available = _available_pages(paged)
-    requested = parse_pages_param(request.args.get("pages"))
+    try:
+        requested = parse_pages_param(request.args.get("pages"))
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
 
     if requested is None:
         non_zero = [p for p in available if p != 0][:PREVIEW_PAGE_LIMIT]
     else:
+        missing = sorted((set(requested) | {0}) - set(available))
+        if missing:
+            return jsonify({"ok": False, "error": f"以下页未保存: {compress_pages(missing)}"}), 400
         non_zero = [p for p in requested if p != 0][:PREVIEW_PAGE_LIMIT]
 
     chosen = sorted(set(non_zero) | {0})
@@ -532,6 +440,8 @@ def api_export(fmt):
 
     try:
         tid = int(request.args.get("tid"))
+        if tid <= 0:
+            raise ValueError
     except (TypeError, ValueError):
         return jsonify({"ok": False, "error": "无效的串号"}), 400
 
@@ -542,7 +452,10 @@ def api_export(fmt):
         return jsonify({"ok": False, "error": "数据不存在"}), 404
 
     available = set(_available_pages(paged))
-    requested = parse_pages_param(request.args.get("pages"))
+    try:
+        requested = parse_pages_param(request.args.get("pages"))
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
 
     if requested is not None:
         wanted = set(requested) | {0}
@@ -617,6 +530,8 @@ def api_export(fmt):
 def api_download_stream():
     try:
         tid = int(request.args.get("tid"))
+        if tid <= 0:
+            raise ValueError
     except (TypeError, ValueError):
         return jsonify({"ok": False, "error": "无效的串号"}), 400
 
@@ -670,12 +585,9 @@ def api_download_stream():
         )
 
     def on_event(ev):
-        q.put(ev)
-
-        if ev.get("event") == "all_done" or (
-            ev.get("event") == "error" and not ev.get("recoverable")
-        ):
-            q.put(None)
+        # 统一在 worker 退出时发送最终错误与关闭标记，避免重复报告同一异常。
+        if ev.get("event") != "error" or ev.get("recoverable"):
+            q.put(ev)
 
     def worker():
         try:
@@ -691,8 +603,11 @@ def api_download_stream():
                 save_images=save_images,
                 image_quality=image_quality,
             )
-        except Exception as e:
-            q.put({"event": "error", "error": str(e)})
+        except ValueError as exc:
+            q.put({"event": "error", "error": str(exc)})
+        except Exception:
+            q.put({"event": "error", "error": "下载异常，请检查网络和本地缓存后重试"})
+        finally:
             q.put(None)
 
     threading.Thread(target=worker, daemon=True).start()
@@ -731,4 +646,4 @@ def api_download_stream():
 
 if __name__ == "__main__":
     DATA_DIR.mkdir(exist_ok=True)
-    app.run(host="0.0.0.0", port=5000, debug=False, threaded=True)
+    app.run(host=os.getenv("NMB_HOST") or "127.0.0.1", port=5000, debug=False, threaded=True)

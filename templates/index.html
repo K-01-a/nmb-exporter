@@ -29,7 +29,7 @@
 
           <div class="mb-2">
             <label class="form-label small mb-1">串号</label>
-            <input id="threadId" type="number" class="form-control" placeholder="例如 50000001" required>
+            <input id="threadId" type="number" min="1" class="form-control" placeholder="例如 50000001" required>
           </div>
 
           <div class="mb-2">
@@ -86,7 +86,7 @@
           <strong id="previewTitle">预览</strong>
           <span class="text-muted small" id="previewMeta"></span>
 
-          <div class="ms-auto d-flex gap-1" id="exportButtons" style="display:none;">
+          <div class="ms-auto gap-1" id="exportButtons" style="display:none;">
             <button class="btn btn-sm btn-outline-secondary" data-fmt="json">JSON</button>
             <button class="btn btn-sm btn-outline-secondary" data-fmt="txt">TXT</button>
             <button class="btn btn-sm btn-outline-secondary" data-fmt="html">HTML</button>
@@ -152,10 +152,13 @@
         <div class="section-title first">账号</div>
 
         <label class="form-label small mb-1">用户 Cookie (userhash)</label>
-        <input id="cookieInput" type="text" class="form-control mb-2" autocomplete="off">
+        <input id="cookieInput" type="password" class="form-control mb-2" autocomplete="new-password"
+               placeholder="输入新的 userhash">
+        <p id="cookieStatus" role="status" class="text-muted small"></p>
 
         <div class="d-flex gap-2 flex-wrap mb-3">
           <button id="saveConfig" class="btn btn-primary btn-sm" type="button">保存</button>
+          <button id="clearConfig" class="btn btn-outline-danger btn-sm" type="button">清除本地 Cookie</button>
         </div>
 
         <div class="section-title">二维码导入</div>

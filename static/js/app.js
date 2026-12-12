@@ -36,7 +36,6 @@ const ext = {
   show_meta: true,
   show_divider: true,
   jpg_width: 1080,
-  export_pages: '',
   save_images: true,
   image_quality: 'thumb',
 };
@@ -55,6 +54,14 @@ function bindExtPanels() {
     });
 
     $$('.ext-input', panel).forEach(el => {
+      if (el.dataset.ext === 'export_pages') {
+        el.addEventListener('input', () => {
+          if (!state.libraryDetail) return;
+          state.libraryDetail.pages = el.value.trim();
+          onExtChange();
+        });
+        return;
+      }
       const k = el.dataset.ext;
       el.value = ext[k] ?? '';
 
@@ -80,22 +87,29 @@ function syncExtPanels() {
 
     $$('.ext-input', panel).forEach(el => {
       const k = el.dataset.ext;
-      el.value = ext[k] ?? '';
+      if (k !== 'export_pages') el.value = ext[k] ?? '';
     });
   });
 }
 
-let extChangeTimer = null;
+const previewTimers = {};
+const previewVersions = {download: 0, library: 0};
+
+function invalidatePreview(tab) {
+  clearTimeout(previewTimers[tab]);
+  previewVersions[tab]++;
+  const prefix = tab === 'library' ? '#libExportButtons' : '#exportButtons';
+  $$(`${prefix} button`).forEach(btn => { btn.disabled = true; });
+  if (tab === 'library') $('#libDelete').disabled = true;
+}
 
 function onExtChange() {
-  clearTimeout(extChangeTimer);
-
-  extChangeTimer = setTimeout(() => {
-    if (state.currentTab === 'download' && state.downloadThread) {
-      refreshDownloadPreview();
-    } else if (state.currentTab === 'library' && state.libraryDetail) {
-      reloadLibraryDetail();
-    }
+  const tab = state.currentTab;
+  if (tab !== 'library' && tab !== 'download') return;
+  invalidatePreview(tab);
+  previewTimers[tab] = setTimeout(() => {
+    if (tab === 'download') refreshDownloadPreview();
+    else reloadLibraryDetail();
   }, 250);
 }
 
@@ -130,8 +144,8 @@ $$('.nav-tab').forEach(t => {
 $('#downloadForm').addEventListener('submit', e => {
   e.preventDefault();
 
-  const tid = parseInt($('#threadId').value, 10);
-  if (!tid) {
+  const tid = Number($('#threadId').value);
+  if (!Number.isSafeInteger(tid) || tid <= 0) {
     toast('请输入串号', 'warning');
     return;
   }
@@ -153,10 +167,15 @@ $('#downloadForm').addEventListener('submit', e => {
 let totalPages = 0;
 let donePages = 0;
 let accumulatedHTML = '';
+let failedPages = [];
+let imageWarning = '';
 
 function startDownload(params) {
   if (state.sse) state.sse.close();
 
+  invalidatePreview('download');
+  failedPages = [];
+  imageWarning = '';
   state.downloadThread = {
     tid: params.tid,
     only_po: !!params.only_po,
@@ -174,13 +193,14 @@ function startDownload(params) {
   $('#previewTitle').textContent = `No.${params.tid}${params.only_po ? '（仅Po）' : ''}`;
   $('#previewMeta').textContent = '';
   $('#downloadPreview').srcdoc = '';
-  $('#exportButtons').style.display = '';
+  $('#exportButtons').style.display = 'none';
 
   const qs = new URLSearchParams(params).toString();
   const sse = new EventSource(`/api/download_stream?${qs}`);
   state.sse = sse;
 
   sse.onmessage = ev => {
+    if (state.sse !== sse) return;
     try {
       handleSSE(JSON.parse(ev.data));
     } catch (e) {
@@ -189,6 +209,8 @@ function startDownload(params) {
   };
 
   sse.onerror = () => {
+    if (state.sse !== sse) return;
+    if (!state.downloadThread.finished) handleSSE({event:'error', error:'连接中断，请检查本地库或重试'});
     sse.close();
     state.sse = null;
   };
@@ -252,8 +274,8 @@ function handleSSE(d) {
       $('#statusLine').textContent =
         `已完成 ${donePages}/${totalPages || '?'} 页`;
 
-      $('#failedLine').textContent =
-        `失败页：${d.page}`;
+      failedPages.push(d.page);
+      $('#failedLine').textContent = `失败页：${failedPages.join(', ')}`;
       break;
 
     case 'rate_limit':
@@ -267,22 +289,45 @@ function handleSSE(d) {
       break;
 
     case 'images_done':
+      if (d.fail) imageWarning = `${d.fail} 张图片下载失败`;
       $('#statusLine').textContent =
         `[图片] 完成：成功 ${d.ok}，失败 ${d.fail}，合计 ${d.total}`;
       break;
 
     case 'image_error':
-      $('#failedLine').textContent = `图片下载异常：${d.error}`;
+      imageWarning = d.error || '图片下载异常';
+      $('#failedLine').textContent = imageWarning;
       break;
 
-    case 'all_done':
-      $('#stageLabel').textContent = '完成';
-      $('#progressBar').style.width = '100%';
-      toast('下载完成', 'success');
-      refreshDownloadPreview();
+    case 'all_done': {
+      const failed = d.failed_pages || failedPages;
+      const ok = d.successful_pages || [];
+      const none = !ok.length;
+      const partial = failed.length > 0 || !!imageWarning;
+      const label = none ? '下载失败' : partial ? '部分完成' : '下载完成';
+      state.downloadThread.finished = true;
+      state.downloadThread.available = !none;
+      $('#stageLabel').textContent = label;
+      $('#statusLine').textContent = `成功 ${ok.length} 页，失败 ${failed.length} 页`;
+      $('#failedLine').textContent = [
+        failed.length ? `失败页：${failed.join(', ')}` : '', imageWarning,
+      ].filter(Boolean).join(' · ');
+      $('#progressBar').style.width = `${100 * ok.length / (totalPages || 1)}%`;
+      toast(label, none ? 'error' : partial ? 'warning' : 'success');
+      if (!none) {
+        refreshDownloadPreview();
+        if (state.currentTab === 'library') {
+          refreshLibrary();
+          if (state.libraryDetail?.tid === state.downloadThread.tid &&
+              state.libraryDetail.only_po === state.downloadThread.only_po) reloadLibraryDetail();
+        }
+      }
       break;
+    }
 
     case 'error':
+      state.downloadThread.finished = true;
+      $('#stageLabel').textContent = '下载失败';
       $('#failedLine').textContent = d.error || '错误';
       toast(d.error || '错误', 'error');
       break;
@@ -308,30 +353,46 @@ function renderAccumulated() {
   $('#downloadPreview').srcdoc = html;
 }
 
-function refreshDownloadPreview() {
-  if (!state.downloadThread) return;
-
-  const params = new URLSearchParams({
-    tid: state.downloadThread.tid,
-    po: state.downloadThread.only_po ? 1 : 0,
+function exportParams(ctx) {
+  return new URLSearchParams({
+    tid: ctx.tid,
+    po: ctx.only_po ? 1 : 0,
     show_header: ext.show_header ? 1 : 0,
     show_meta: ext.show_meta ? 1 : 0,
     show_divider: ext.show_divider ? 1 : 0,
     image_quality: ext.save_images ? (ext.image_quality || 'thumb') : '',
+    pages: ctx.pages || '',
   });
+}
 
-  fetch(`/api/preview?${params}`)
-    .then(r => r.json())
-    .then(d => {
-      if (!d.ok) {
-        toast(d.error, 'error');
-        return;
-      }
+async function loadPreview(tab, ctx) {
+  invalidatePreview(tab);
+  const version = previewVersions[tab];
+  const library = tab === 'library';
+  const frame = $(library ? '#libPreview' : '#downloadPreview');
+  const meta = $(library ? '#libMeta' : '#previewMeta');
+  const controls = $(library ? '#libExportButtons' : '#exportButtons');
+  frame.srcdoc = '';
+  meta.textContent = '加载中…';
+  try {
+    const response = await fetch(`/api/preview?${exportParams(ctx)}`);
+    const d = await response.json();
+    if (version !== previewVersions[tab]) return;
+    if (!d.ok) throw new Error(d.error || '预览失败');
+    frame.srcdoc = d.html;
+    meta.textContent = `共 ${d.count} 楼，已渲染页：${d.rendered_pages.join(',')}`;
+    controls.style.display = library ? '' : 'flex';
+    $$('button', controls).forEach(btn => { btn.disabled = false; });
+    if (library) $('#libDelete').disabled = false;
+  } catch (error) {
+    if (version !== previewVersions[tab]) return;
+    meta.textContent = error.message;
+    toast(error.message, 'error');
+  }
+}
 
-      $('#downloadPreview').srcdoc = d.html;
-      $('#previewMeta').textContent =
-        `共 ${d.count} 楼，已渲染页：${d.rendered_pages.join(',')}`;
-    });
+function refreshDownloadPreview() {
+  if (state.downloadThread?.available) loadPreview('download', state.downloadThread);
 }
 
 $$('#exportButtons button').forEach(btn => {
@@ -342,12 +403,19 @@ $$('#exportButtons button').forEach(btn => {
 });
 
 // ========== 本地库 ==========
+let libraryVersion = 0;
 function refreshLibrary() {
+  const version = ++libraryVersion;
   fetch('/api/threads')
     .then(r => r.json())
     .then(d => {
+      if (version !== libraryVersion) return;
+      if (!d.ok) return toast(d.error || '读取本地库失败', 'error');
       state.libraryList = d.threads || [];
       renderLibraryList();
+    })
+    .catch(() => {
+      if (version === libraryVersion) toast('读取本地库失败，请重试', 'error');
     });
 }
 
@@ -386,7 +454,9 @@ function renderLibraryList() {
       state.libraryDetail = {
         tid: t.thread_id,
         only_po: t.only_po,
+        pages: '',
       };
+      $('[data-ext="export_pages"]').value = '';
 
       renderLibraryList();
       reloadLibraryDetail();
@@ -406,28 +476,7 @@ function reloadLibraryDetail() {
   $('#libExtBox').style.display = '';
   $('#libDelete').style.display = '';
 
-  const params = new URLSearchParams({
-    tid: t.tid,
-    po: t.only_po ? 1 : 0,
-    show_header: ext.show_header ? 1 : 0,
-    show_meta: ext.show_meta ? 1 : 0,
-    show_divider: ext.show_divider ? 1 : 0,
-    image_quality: ext.save_images ? (ext.image_quality || 'thumb') : '',
-    pages: ext.export_pages || '',
-  });
-
-  fetch(`/api/preview?${params}`)
-    .then(r => r.json())
-    .then(d => {
-      if (!d.ok) {
-        toast(d.error, 'error');
-        return;
-      }
-
-      $('#libPreview').srcdoc = d.html;
-      $('#libMeta').textContent =
-        `共 ${d.count} 楼，已渲染页：${d.rendered_pages.join(',')}`;
-    });
+  loadPreview('library', t);
 }
 
 $$('#libExportButtons button').forEach(btn => {
@@ -446,12 +495,23 @@ $('#libDelete').addEventListener('click', () => {
 
   const t = state.libraryDetail;
 
+  invalidatePreview('library');
   fetch(`/api/thread/${t.tid}?po=${t.only_po ? 1 : 0}`, {
     method:'DELETE',
   })
     .then(r => r.json())
     .then(d => {
-      if (d.ok) {
+      if (!d.ok) throw new Error(d.error || '删除失败');
+      refreshLibrary();
+      if (state.downloadThread?.tid === t.tid && state.downloadThread.only_po === t.only_po) {
+        invalidatePreview('download');
+        state.downloadThread.available = false;
+        $('#downloadPreview').srcdoc = '';
+        $('#previewMeta').textContent = '本地缓存已删除';
+        $('#exportButtons').style.display = 'none';
+      }
+      if (state.libraryDetail === t) {
+        invalidatePreview('library');
         toast('已删除', 'success');
 
         state.libraryDetail = null;
@@ -463,23 +523,18 @@ $('#libDelete').addEventListener('click', () => {
         $('#libExtBox').style.display = 'none';
         $('#libDelete').style.display = 'none';
 
-        refreshLibrary();
       }
+    })
+    .catch(error => {
+      toast(error.message, 'error');
+      if (state.libraryDetail === t) reloadLibraryDetail();
     });
 });
 
 // ========== 导出 ==========
 function doExport(fmt, ctx) {
-  const params = new URLSearchParams({
-    tid: ctx.tid,
-    po: ctx.only_po ? 1 : 0,
-    show_header: ext.show_header ? 1 : 0,
-    show_meta: ext.show_meta ? 1 : 0,
-    show_divider: ext.show_divider ? 1 : 0,
-    width: parseInt(ext.jpg_width, 10) || 1080,
-    image_quality: ext.save_images ? (ext.image_quality || 'thumb') : '',
-    pages: ext.export_pages || '',
-  });
+  const params = exportParams(ctx);
+  params.set('width', parseInt(ext.jpg_width, 10) || 1080);
 
   window.open(`/api/export/${fmt}?${params}`, '_blank');
 }
@@ -490,25 +545,35 @@ function loadConfig() {
     .then(r => r.json())
     .then(d => {
       if (d.ok) {
-        $('#cookieInput').value = (d.config && d.config.cookie) || '';
+        $('#cookieStatus').textContent = d.config.configured ? '已配置，现有内容不会回显' : '尚未配置';
       }
     });
 }
 
-$('#saveConfig').addEventListener('click', () => {
-  fetch('/api/config', {
-    method:'POST',
-    headers:{
-      'Content-Type':'application/json',
-    },
-    body:JSON.stringify({
-      cookie: $('#cookieInput').value.trim(),
-    }),
-  })
-    .then(r => r.json())
-    .then(d => {
-      if (d.ok) toast('已保存', 'success');
+async function saveCookie(cookie) {
+  try {
+    const response = await fetch('/api/config', {
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({cookie}),
     });
+    const d = await response.json();
+    if (!d.ok) throw new Error(d.error || '保存失败');
+    $('#cookieInput').value = '';
+    loadConfig();
+    toast(cookie ? '已保存' : '本地 Cookie 已清除', 'success');
+  } catch (error) {
+    toast(error.message, 'error');
+  }
+}
+
+$('#saveConfig').addEventListener('click', () => {
+  const value = $('#cookieInput').value.trim();
+  if (value) saveCookie(value);
+  else toast('请输入新的 userhash', 'warning');
+});
+$('#clearConfig').addEventListener('click', () => {
+  if (confirm('确定清除本地保存的 Cookie？')) saveCookie('');
 });
 
 // ========== 二维码导入 userhash ==========
@@ -542,7 +607,9 @@ $('#parseQrcode').addEventListener('click', () => {
         return;
       }
 
-      $('#cookieInput').value = d.cookie || '';
+      $('#cookieInput').value = '';
+      fileInput.value = '';
+      loadConfig();
 
       if (d.name) {
         toast(`已读取并保存：${d.name}`, 'success');

@@ -99,7 +99,7 @@ python parse_qrcode.py qrcode.png --config my.json
 python webui.py
 ```
 
-启动后访问 <http://127.0.0.1:5000>（默认监听 `0.0.0.0:5000`）。界面可以：
+启动后访问 <http://127.0.0.1:5000>（默认仅监听本机）。界面可以：
 
 - 保存 Cookie 或上传二维码图片自动解析
 - 填写串号下载，可设置页数范围（如 `1-3,5`）、线程数、仅 PO、断点续传
@@ -141,6 +141,10 @@ python thread.py 50000001 --resume --export-pages 1,2,5 --format txt
 | `--width` | JPG 导出宽度，默认 1080 |
 | `--save-images` | 同时下载图片并嵌入导出结果 |
 | `--image-quality` | 图片质量：`thumb`（缩略图）或 `image`（原图），默认 `thumb` |
+
+页码需要给出完整范围，支持 0 到 20000 页。指定页码时会刷新这些页和串首。
+下载失败的页面不会替换原缓存。部分失败时 Web UI 会列出缺失页，命令行以非零状态退出，已成功的页面仍保留。
+缓存文件无法读取时请先备份并检查文件，再恢复下载。已安装过旧版的用户需要重新运行 `pip install -r requirements.txt` 安装文件锁依赖。
 
 ### 单独导出已有数据
 
@@ -227,6 +231,7 @@ data/
 ```
 ├── thread.py           # 抓取与缓存核心 + 命令行入口
 ├── export.py           # 六种格式的导出实现（JSON/TXT/JPG/DOC/PDF/HTML）
+├── cache_io.py         # 文件锁与原子写入
 ├── images.py           # CDN 选择、图片下载与缓存
 ├── parse_qrcode.py     # 二维码 Cookie 解析
 ├── webui.py            # Flask Web UI 与 REST / SSE 接口
@@ -240,7 +245,7 @@ data/
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| `GET` / `POST` | `/api/config` | 读取 / 写入 Cookie 配置 |
+| `GET` / `POST` | `/api/config` | 读取是否已配置 / 写入 Cookie，凭证不回显 |
 | `POST` | `/api/config/qrcode` | 上传二维码图片并解析 Cookie |
 | `GET` | `/api/threads` | 已缓存串列表 |
 | `DELETE` | `/api/thread/<tid>` | 删除指定串的本地数据 |
@@ -249,13 +254,28 @@ data/
 | `GET` | `/api/export/<fmt>?tid=&po=&pages=` | 导出并下载 |
 | `GET` | `/api/download_stream?tid=&only_po=&pages=&threads=&save_images=&image_quality=` | SSE 实时下载进度 |
 
+下载流的 `all_done.status` 取 `success`、`partial` 或 `failed`，`failed_pages` 列出本次抓取失败的页码。
+总页数无效或文件无法读写时发送 `error` 后关闭。图片下载失败会保留已经保存的正文并标为部分完成。
+
+## 离线回归测试
+
+在仓库根目录运行 `python -m unittest discover -s tests -v`。测试使用临时缓存和模拟响应，无需真实账号。
+
+可选的浏览器回归会启动仅监听本机的临时 Flask 服务。已有 Chromium 时可设置 `CHROMIUM_PATH` 跳过浏览器下载。
+
+```bash
+python -m pip install playwright
+python -m playwright install chromium
+python -m unittest discover -s tests -p browser.py -v
+```
+
 ## 说明与免责声明
 
 - 本项目仅用于**个人备份与阅读**，请遵守 X岛的使用条款及相关法律法规。
 - 请勿高频请求站点。工具已内置 429 退避与并发限制，请勿移除或绕过这些限制。
 - 导出的串内容版权归原作者所有，请勿用于商业用途或未经许可的二次传播。
 - Cookie(`userhash`) 等同于账号凭证，请妥善保管，切勿提交到公开仓库或分享给他人。
-- Web UI 默认监听 `0.0.0.0:5000` 且**不带任何登录鉴权**，任何能访问该端口的人都可以读取你的缓存与 Cookie 配置，因此请勿将其直接暴露到公网；确需远程访问时，请自行通过反向代理并添加访问控制。
+- Web UI 默认仅监听 `127.0.0.1:5000`，**不带登录鉴权**。如需远程访问，请先配置带访问控制的反向代理。可以通过 `NMB_HOST` 指定监听地址，切勿直接对公网开放。
 - `fonts/` 目录中的 Noto 系列字体遵循 SIL Open Font License 1.1；如再分发本项目，请自行确认其余字体资源的授权。
 
 ## 许可证

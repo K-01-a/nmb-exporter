@@ -199,7 +199,7 @@ input, select, textarea, button {
 /* toast */
 .toast-container {
   position:fixed;
-  top:16px;
+  bottom:16px;
   right:16px;
   z-index:9999;
   display:flex;
@@ -343,7 +343,7 @@ input, select, textarea, button {
   .toast-container {
     left:12px;
     right:12px;
-    top:12px;
+    bottom:12px;
     width:auto;
     max-width:none;
     align-items:stretch;

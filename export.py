@@ -295,8 +295,12 @@ def _content_to_html(content: str) -> str:
 def load_posts(path: str) -> List[Dict[str, Any]]:
     with open(path, "r", encoding="utf-8") as f:
         data = json.load(f)
-    if not isinstance(data, list):
-        raise ValueError(f"JSON 根节点必须是数组，实际为: {type(data).__name__}")
+    if isinstance(data, dict):
+        if not all(key.isdecimal() and isinstance(page, list) for key, page in data.items()):
+            raise ValueError("分页 JSON 必须使用数字页码和楼层数组")
+        data = [post for key in sorted(data, key=int) for post in data[key]]
+    if not isinstance(data, list) or not all(isinstance(post, dict) for post in data):
+        raise ValueError("JSON 必须是楼层数组或按页缓存的对象")
     return data
 
 
@@ -1216,9 +1220,14 @@ def _cli():
 
     data = load_posts(args.input)
     output_path = args.output or f"{Path(args.input).stem}.{args.format}"
+    if Path(output_path).resolve() == Path(args.input).resolve():
+        parser.error("输出路径不能覆盖输入缓存，请使用 -o 指定新文件")
     image_opts = None
     if args.image_quality:
         image_opts = {"quality": args.image_quality, "mode": "embed", "fetch": True}
+        tid = Path(args.input).stem.split("_")[0]
+        if tid.isdecimal():
+            image_opts["base_dir"] = str(Path(IMAGE_DIR_DEFAULT) / tid)
     export_data(data, args.format, output_path,
                 show_header=args.show_header, show_meta=args.show_meta,
                 show_divider=args.show_divider, width=args.width,

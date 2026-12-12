@@ -14,6 +14,8 @@ from typing import Any, Callable, Dict, List, Optional
 
 import requests
 
+from cache_io import atomic_file
+
 IMAGE_DIR = "data/images"
 CDN_FALLBACK = "https://image.nmb.best/"
 CDN_TTL = 3600
@@ -95,11 +97,11 @@ def download_image(img: str, ext: str, quality: str,
             if limiter: limiter.report_429()
             else: time.sleep(min(2 ** (attempt + 1), 30))
             continue
-        if r.status_code != 200:
+        if r.status_code != 200 or not r.content:
             return None
         try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(r.content)
+            with atomic_file(target) as tmp:
+                tmp.write_bytes(r.content)
         except OSError:
             return None
         if limiter: limiter.report_success()
